@@ -6,6 +6,8 @@ import (
 	"hash/fnv"
 	"io/ioutil"
 	"log"
+	"net"
+	"net/http"
 	"net/rpc"
 	"os"
 	"sort"
@@ -33,11 +35,52 @@ func ihash(key string) int {
 	return int(h.Sum32() & 0x7fffffff)
 }
 
+// 【新增】获取本机非回环 IP
+func getLocalIP() string {
+	// 【修改】优先读取环境变量
+	if env := os.Getenv("WORKER_IP"); env != "" {
+		return env
+	}
+
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return "127.0.0.1"
+	}
+	for _, address := range addrs {
+		if ipnet, ok := address.(*net.IPNet); ok && !ipnet.IP.IsLoopback() {
+			if ipnet.IP.To4() != nil {
+				return ipnet.IP.String()
+			}
+		}
+	}
+	return "127.0.0.1"
+}
+
+// 全局变量保存本机 HTTP 地址
+var myWorkerAddress string
+
 // main/mrworker.go calls this function.
 func Worker(mapf func(string, string) []KeyValue,
 	reducef func(string, []string) string) {
 
 	// Your worker implementation here.
+
+	// 【新增】启动 HTTP 文件服务器
+	// 监听随机端口 (:0)
+	l, err := net.Listen("tcp", ":0")
+	if err != nil {
+		log.Fatal("network error:", err)
+	}
+	port := l.Addr().(*net.TCPAddr).Port
+	// 组合出 "IP:Port"
+	myWorkerAddress = fmt.Sprintf("%s:%d", getLocalIP(), port)
+
+	// 启动文件服务（在后台运行）
+	go func() {
+		// 直接把当前目录暴露出去
+		http.Serve(l, http.FileServer(http.Dir(".")))
+	}()
+
 	// 循环向 Coordinator 请求任务
 	for {
 		args := GetTaskArgs{}
@@ -89,7 +132,7 @@ func doMap(mapf func(string, string) []KeyValue, reply *GetTaskReply) {
 
 	for i := 0; i < reply.NReduce; i++ {
 		// 使用临时文件，防止 crash 导致只有部分写入
-		f, err := ioutil.TempFile("", "mr-map-tmp-")
+		f, err := ioutil.TempFile(".", "mr-map-tmp-")
 		if err != nil {
 			log.Fatalf("cannot create temp file")
 		}
@@ -114,7 +157,9 @@ func doMap(mapf func(string, string) []KeyValue, reply *GetTaskReply) {
 	}
 
 	// 6. 汇报完成
-	reportArgs := ReportTaskArgs{Type: TaskMap, TaskID: reply.TaskID}
+	reportArgs := ReportTaskArgs{Type: TaskMap, TaskID: reply.TaskID,
+		WorkerAddress: myWorkerAddress, // 新增
+	}
 	call("Coordinator.ReportTask", &reportArgs, &ReportTaskReply{})
 }
 
@@ -122,15 +167,53 @@ func doMap(mapf func(string, string) []KeyValue, reply *GetTaskReply) {
 func doReduce(reducef func(string, []string) string, reply *GetTaskReply) {
 	intermediate := []KeyValue{}
 
-	// 1. 读取所有 Map 任务产生的中间文件 (mr-*-ReduceTaskID)
-	for i := 0; i < reply.NMap; i++ {
-		fileName := fmt.Sprintf("mr-%d-%d", i, reply.TaskID)
-		file, err := os.Open(fileName)
+	// // 1. 读取所有 Map 任务产生的中间文件 (mr-*-ReduceTaskID)
+	// for i := 0; i < reply.NMap; i++ {
+	// 	fileName := fmt.Sprintf("mr-%d-%d", i, reply.TaskID)
+	// 	file, err := os.Open(fileName)
+	// 	if err != nil {
+	// 		// 如果没有这个文件，可能该 Map 任务未产生对应 bucket 的数据，跳过
+	// 		continue
+	// 	}
+	// 	dec := json.NewDecoder(file)
+	// 	for {
+	// 		var kv KeyValue
+	// 		if err := dec.Decode(&kv); err != nil {
+	// 			break
+	// 		}
+	// 		intermediate = append(intermediate, kv)
+	// 	}
+	// 	file.Close()
+	// }
+
+	// 【修改点】创建一个带超时的 HTTP Client
+	client := &http.Client{
+		Timeout: 5 * time.Second, // 设置 5 秒超时，防止无限等待
+	}
+
+	// 【修改】从 HTTP 拉取文件，而不是 os.Open
+	for i, mapWorkerAddr := range reply.MapLocations {
+		// 构造 URL: http://IP:Port/mr-MapID-ReduceID
+		url := fmt.Sprintf("http://%s/mr-%d-%d", mapWorkerAddr, i, reply.TaskID)
+
+		// 发送请求
+		resp, err := client.Get(url)
 		if err != nil {
-			// 如果没有这个文件，可能该 Map 任务未产生对应 bucket 的数据，跳过
-			continue
+			// 【修改点】不再是 continue，而是报错并退出
+			fmt.Printf("Download failed from %s, reporting missing map task %d\n", url, i)
+
+			// 1. 通知 Coordinator 重做这个 Map 任务
+			reportArgs := ReportMissingArgs{MapTaskID: i}
+			call("Coordinator.ReportMissingFile", &reportArgs, &ReportMissingReply{})
+
+			// 2. 放弃当前的 Reduce 任务 (因为数据不全，算了也没用)
+			// 直接 return，等待 Coordinator 重新调度完 Map 后，
+			// 以后会重新领取到这个 Reduce 任务
+			return
 		}
-		dec := json.NewDecoder(file)
+
+		// 解码
+		dec := json.NewDecoder(resp.Body)
 		for {
 			var kv KeyValue
 			if err := dec.Decode(&kv); err != nil {
@@ -138,7 +221,7 @@ func doReduce(reducef func(string, []string) string, reply *GetTaskReply) {
 			}
 			intermediate = append(intermediate, kv)
 		}
-		file.Close()
+		resp.Body.Close()
 	}
 
 	// 2. 排序
@@ -210,11 +293,22 @@ func CallExample() {
 // usually returns true.
 // returns false if something goes wrong.
 func call(rpcname string, args interface{}, reply interface{}) bool {
-	// c, err := rpc.DialHTTP("tcp", "127.0.0.1"+":1234")
-	sockname := coordinatorSock()
-	c, err := rpc.DialHTTP("unix", sockname)
+	// sockname := coordinatorSock()
+	// c, err := rpc.DialHTTP("unix", sockname)
+	// 【修改】使用 TCP 连接
+	// 这里的 IP 假设 Coordinator 就在本机，如果是多机测试，这里需要改成 Coordinator 的真实 IP
+	// 优先从环境变量读取 Coordinator 地址，如果没有则默认 127.0.0.1
+	host := os.Getenv("COORDINATOR_HOST")
+	if host == "" {
+		host = "127.0.0.1"
+	}
+
+	// 拼装地址
+	address := host + coordinatorSock()
+
+	c, err := rpc.DialHTTP("tcp", address)
 	if err != nil {
-		log.Fatal("dialing:", err)
+		return false
 	}
 	defer c.Close()
 

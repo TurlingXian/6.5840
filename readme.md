@@ -1,0 +1,56 @@
+### basic
+
+```
+cd src/main
+
+# 1. 清理环境
+rm mr-out*
+rm wc.so
+
+# 2. 重新编译插件 (确保和 worker 编译参数一致，如果之前要把 -race 去掉这里也要去)
+go build -race -buildmode=plugin ../mrapps/wc.go
+
+# 3. 运行测试脚本
+bash test-mr.sh
+```
+
+sometimes
+
+```
+# 1. 强制杀掉所有 Coordinator 和 Worker
+killall mrcoordinator mrworker
+
+# 2. 再次确认端口是否被释放 (如果没有任何输出，说明 1234 端口空闲了)
+lsof -i :1234
+
+# 3. 清理旧的输出文件
+rm mr-out*
+```
+
+### advanced
+
+```
+ssh -i vockey.pem ec2-user@<your_public_ip>
+
+场景：双 AWS 实例部署 (内网互通)
+
+Instance A (Coordinator + Worker 1) IP: 172.31.0.1
+
+Bash
+
+# 启动 Coordinator
+go run mrcoordinator.go pg-*.txt
+
+# 启动 Worker 1
+export COORDINATOR_HOST=127.0.0.1
+export WORKER_IP=172.31.0.1
+go run mrworker.go wc.so
+Instance B (Worker 2) IP: 172.31.0.2
+
+Bash
+
+# 启动 Worker 2
+export COORDINATOR_HOST=172.31.0.1
+export WORKER_IP=172.31.0.2
+go run mrworker.go wc.so
+```
