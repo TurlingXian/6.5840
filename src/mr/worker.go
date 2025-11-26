@@ -16,7 +16,7 @@ import (
 	"time"
 )
 
-// ====== KV 及排序 ======
+// ====== KV and Sorting ======
 
 type KeyValue struct {
 	Key   string
@@ -34,10 +34,10 @@ func ihash(key string) int {
 	return int(h.Sum32() & 0x7fffffff)
 }
 
-// ====== Worker 自身的 RPC：提供分片抓取 ======
+// ====== Worker's Own RPC: Provide Partition Fetching ======
 
 type WorkerRPC struct {
-	BaseDir string // 当前目录 "."
+	BaseDir string // Current directory "."
 }
 
 func (w *WorkerRPC) FetchPartition(args *FetchArgs, reply *FetchReply) error {
@@ -46,7 +46,7 @@ func (w *WorkerRPC) FetchPartition(args *FetchArgs, reply *FetchReply) error {
 	if err != nil {
 		reply.Exists = false
 		reply.Data = nil
-		return nil // 文件不存在 → 业务上报告缺失，不算 RPC 错
+		return nil // File does not exist -> report missing logically, not an RPC error
 	}
 	defer f.Close()
 	b, err := ioutil.ReadAll(f)
@@ -58,11 +58,11 @@ func (w *WorkerRPC) FetchPartition(args *FetchArgs, reply *FetchReply) error {
 	return nil
 }
 
-// ====== Worker 主循环 ======
+// ====== Worker Main Loop ======
 
 var myWorkerAddress string
 
-// 选择可连通的 IPv4 地址（分布式时用）；支持 WORKER_IP 覆盖
+// Pick a reachable IPv4 address (for distributed mode); supports WORKER_IP override
 func pickLocalIPv4() string {
 	if ip := os.Getenv("WORKER_IP"); ip != "" {
 		return ip
@@ -79,12 +79,12 @@ func pickLocalIPv4() string {
 func Worker(mapf func(string, string) []KeyValue,
 	reducef func(string, []string) string) {
 
-	// 1) 启动 Worker 自身的 RPC Server（TCP :0）
+	// 1) Start Worker's own RPC Server (TCP :0)
 	ln, err := net.Listen("tcp", ":0")
 	if err != nil {
 		log.Fatal("worker listen error:", err)
 	}
-	// 组合一个对外可达的 ip:port（本地=127.0.0.1，分布式=内网IP）
+	// Combine to form an externally reachable ip:port (local=127.0.0.1, distributed=internal IP)
 	port := ln.Addr().(*net.TCPAddr).Port
 	host := "127.0.0.1"
 	if os.Getenv("DISTRIBUTED") == "true" {
@@ -96,12 +96,15 @@ func Worker(mapf func(string, string) []KeyValue,
 	rpc.HandleHTTP()
 	go http.Serve(ln, nil)
 
-	// 2) 轮询获取任务
+	// 2) Poll for tasks
 	for {
 		args := GetTaskArgs{}
 		reply := GetTaskReply{}
+		// [Advanced Requirement] Detect coordinator failure
+		// If the call fails (returns false), it usually means the coordinator
+		// has exited (job done) or crashed. The worker should exit gracefully.
 		if !call("Coordinator.GetTask", &args, &reply) {
-			// 协调器已退出 → worker 退出
+			// Coordinator has exited -> worker exits
 			return
 		}
 
@@ -121,7 +124,7 @@ func Worker(mapf func(string, string) []KeyValue,
 // ====== Map ======
 
 func doMap(mapf func(string, string) []KeyValue, reply *GetTaskReply) {
-	// 1) 读输入
+	// 1) Read input
 	f, err := os.Open(reply.FileName)
 	if err != nil {
 		log.Fatalf("cannot open %v", reply.FileName)
@@ -132,10 +135,10 @@ func doMap(mapf func(string, string) []KeyValue, reply *GetTaskReply) {
 	}
 	_ = f.Close()
 
-	// 2) 调 mapf
+	// 2) Call mapf
 	kva := mapf(reply.FileName, string(content))
 
-	// 3) 为每个 reduce 桶创建临时文件与 encoder
+	// 3) Create temp files and encoders for each reduce bucket
 	encoders := make([]*json.Encoder, reply.NReduce)
 	tmpFiles := make([]*os.File, reply.NReduce)
 
@@ -148,7 +151,7 @@ func doMap(mapf func(string, string) []KeyValue, reply *GetTaskReply) {
 		encoders[i] = json.NewEncoder(tf)
 	}
 
-	// 4) 写入对应桶
+	// 4) Write to corresponding bucket
 	for _, kv := range kva {
 		b := ihash(kv.Key) % reply.NReduce
 		if err := encoders[b].Encode(&kv); err != nil {
@@ -156,14 +159,14 @@ func doMap(mapf func(string, string) []KeyValue, reply *GetTaskReply) {
 		}
 	}
 
-	// 5) 原子重命名
+	// 5) Atomic rename
 	for i, tf := range tmpFiles {
 		_ = tf.Close()
 		final := fmt.Sprintf("mr-%d-%d", reply.TaskID, i)
 		_ = os.Rename(tf.Name(), final)
 	}
 
-	// 6) 汇报完成（带上自己的 RPC 地址）
+	// 6) Report completion (include own RPC address)
 	rArgs := ReportTaskArgs{
 		Type:          TaskMap,
 		TaskID:        reply.TaskID,
@@ -172,13 +175,13 @@ func doMap(mapf func(string, string) []KeyValue, reply *GetTaskReply) {
 	call("Coordinator.ReportTask", &rArgs, &ReportTaskReply{})
 }
 
-// ====== Reduce（通过 RPC 拉取各 Map 的本地分片） ======
+// ====== Reduce (Fetch Map partitions via RPC) ======
 
 func doReduce(reducef func(string, []string) string, reply *GetTaskReply) {
 	intermediate := make([]KeyValue, 0, 1024)
 
 	if os.Getenv("DISTRIBUTED") == "true" {
-		// ------ 分布式：worker↔worker 通过 RPC 拉取 ------
+		// ------ Distributed: worker <-> worker fetch via RPC ------
 		const maxAttempts = 2
 		for m := 0; m < reply.NMap; m++ {
 			addr := ""
@@ -222,12 +225,12 @@ func doReduce(reducef func(string, []string) string, reply *GetTaskReply) {
 			}
 		}
 	} else {
-		// ------ 本地测试：直接从共享目录读 mr-m-r 文件 ------
+		// ------ Local test: read mr-m-r files directly from shared directory ------
 		for m := 0; m < reply.NMap; m++ {
 			name := fmt.Sprintf("mr-%d-%d", m, reply.TaskID)
 			f, err := os.Open(name)
 			if err != nil {
-				// 某个 map 分片缺失：回退让 coordinator 重做该 map
+				// A map partition is missing: fallback to let coordinator re-do that map
 				reportMissingAndReturn(m)
 				return
 			}
@@ -239,7 +242,7 @@ func doReduce(reducef func(string, []string) string, reply *GetTaskReply) {
 						break
 					}
 					_ = f.Close()
-					// 视为被写坏/不完整，触发回退
+					// Treated as corrupted/incomplete, trigger fallback
 					reportMissingAndReturn(m)
 					return
 				}
@@ -249,7 +252,7 @@ func doReduce(reducef func(string, []string) string, reply *GetTaskReply) {
 		}
 	}
 
-	// 排序与规约（与你已有相同）
+	// Sort and Reduce (same as existing logic)
 	sort.Sort(ByKey(intermediate))
 
 	tf, err := ioutil.TempFile(".", "mr-reduce-tmp-")
@@ -287,7 +290,7 @@ func reportMissingAndReturn(mapID int) {
 	_ = call("Coordinator.ReportMissingFile", &ReportMissingArgs{MapTaskID: mapID}, &ReportMissingReply{})
 }
 
-// ====== 与 Coordinator 的 RPC 帮助函数 ======
+// ====== RPC Helper Functions for Coordinator ======
 
 func call(rpcname string, args interface{}, reply interface{}) bool {
 	var c *rpc.Client

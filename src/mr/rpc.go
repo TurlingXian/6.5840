@@ -5,12 +5,12 @@ import (
 	"strconv"
 )
 
-// ====== 公共 RPC 类型 ======
+// ====== Common RPC Definitions ======
 
 type ExampleArgs struct{ X int }
 type ExampleReply struct{ Y int }
 
-// 任务类型
+// Task type
 type TaskType int
 
 const (
@@ -20,34 +20,34 @@ const (
 	TaskExit   TaskType = 3
 )
 
-// Worker -> Coordinator: 请求任务
+// Worker -> Coordinator: Request a task
 type GetTaskArgs struct{}
 
-// Coordinator -> Worker: 分配任务
+// Coordinator -> Worker: Assign a task
 type GetTaskReply struct {
 	Type         TaskType
 	TaskID       int    // Map: 0..nMap-1; Reduce: 0..nReduce-1
-	FileName     string // 仅 Map 任务使用
-	NReduce      int    // Map 阶段需要
-	NMap         int    // Reduce 阶段需要
+	FileName     string // Used only for Map tasks
+	NReduce      int    // Needed for Map phase
+	NMap         int    // Needed for Reduce phase
 	MapLocations []string
 }
 
-// Worker -> Coordinator: 汇报完成
+// Worker -> Coordinator: Report task completion
 type ReportTaskArgs struct {
 	Type          TaskType
 	TaskID        int
-	WorkerAddress string // Map 完成时上报自己的 RPC 地址
+	WorkerAddress string // Map task reports its RPC address upon completion
 }
 type ReportTaskReply struct{}
 
-// Reduce Worker 发现某个 Map 分片拿不到
+// Reduce Worker reports missing Map partition
 type ReportMissingArgs struct {
 	MapTaskID int
 }
 type ReportMissingReply struct{}
 
-// ====== Worker<->Worker 的抓取 RPC ======
+// ====== Worker<->Worker Fetch RPC ======
 
 type FetchArgs struct {
 	MapTaskID    int
@@ -58,9 +58,7 @@ type FetchReply struct {
 	Exists bool
 }
 
-// ====== Coordinator 监听地址选择 ======
-
-// 本地模式：Unix Socket；分布式模式（DISTRIBUTED=true）：TCP :1234
+// local mode: Unix Socket; distributed mode (DISTRIBUTED=true): TCP :1234
 func coordinatorSock() string {
 	if os.Getenv("DISTRIBUTED") == "true" {
 		return ":1234"

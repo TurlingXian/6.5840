@@ -13,7 +13,7 @@ import (
 	"time"
 )
 
-// ====== 内部状态 ======
+// ====== Internal Status ======
 
 type TaskStatus int
 
@@ -28,7 +28,7 @@ type Task struct {
 	ID        int
 	Status    TaskStatus
 	StartTime time.Time
-	Epoch     int // 该任务被分配时的世代号
+	Epoch     int // The epoch when this task was assigned
 }
 
 type Coordinator struct {
@@ -38,8 +38,8 @@ type Coordinator struct {
 	phase        string // "Map" / "Reduce" / "Done"
 	mapTasks     []Task
 	reduceTasks  []Task
-	mapLocations []string // index=MapTaskID，value="ip:port"
-	epoch        int      // 全局世代号；每次从 Reduce 回退到 Map 时 +1
+	mapLocations []string // index=MapTaskID, value="ip:port"
+	epoch        int      // Global epoch; incremented every time we fallback from Reduce to Map
 }
 
 // ====== RPC handlers ======
@@ -54,6 +54,9 @@ func (c *Coordinator) GetTask(_ *GetTaskArgs, reply *GetTaskReply) error {
 		for i := range c.mapTasks {
 			st := c.mapTasks[i].Status
 			if st == StatusInProgress && time.Since(c.mapTasks[i].StartTime) > 10*time.Second {
+				// [Advanced Requirement] Handle worker failures and delays
+				// If a worker hasn't finished in 10 seconds, we assume it crashed
+				// or is too slow. We reset the task to Idle to re-assign it to another worker.
 				c.mapTasks[i].Status = StatusIdle
 				st = StatusIdle
 			}
@@ -84,13 +87,16 @@ func (c *Coordinator) GetTask(_ *GetTaskArgs, reply *GetTaskReply) error {
 		for i := range c.reduceTasks {
 			st := c.reduceTasks[i].Status
 			if st == StatusInProgress && time.Since(c.reduceTasks[i].StartTime) > 10*time.Second {
+				// [Advanced Requirement] Handle worker failures and delays
+				// If a worker hasn't finished in 10 seconds, we assume it crashed
+				// or is too slow. We reset the task to Idle to re-assign it to another worker.
 				c.reduceTasks[i].Status = StatusIdle
 				st = StatusIdle
 			}
 			if st == StatusIdle {
 				c.reduceTasks[i].Status = StatusInProgress
 				c.reduceTasks[i].StartTime = time.Now()
-				c.reduceTasks[i].Epoch = c.epoch // 随当前世代分配
+				c.reduceTasks[i].Epoch = c.epoch // Assign with current epoch
 
 				reply.Type = TaskReduce
 				reply.TaskID = c.reduceTasks[i].ID
@@ -103,7 +109,7 @@ func (c *Coordinator) GetTask(_ *GetTaskArgs, reply *GetTaskReply) error {
 			}
 		}
 
-		// —— 完成守门：进入 Done 之前，检查磁盘上是否真的有 nReduce 个 mr-out-* 文件 ——
+		// -- Completion Gatekeeper: Before entering Done, check if nReduce mr-out-* files actually exist on disk --
 		if allDone {
 			matches, _ := filepath.Glob("mr-out-*")
 			have := 0
@@ -114,14 +120,14 @@ func (c *Coordinator) GetTask(_ *GetTaskArgs, reply *GetTaskReply) error {
 				}
 			}
 			if have < c.nReduce {
-				// 不齐，强制所有 reduce 回收为 Idle，继续停留在 Reduce 阶段补跑
+				// Incomplete, force all reduce tasks back to Idle, stay in Reduce phase to rerun
 				for i := range c.reduceTasks {
 					c.reduceTasks[i].Status = StatusIdle
 				}
 				reply.Type = TaskWait
 				return nil
 			}
-			// 文件齐全，真正完成
+			// Files complete, truly finished
 			c.phase = "Done"
 			reply.Type = TaskExit
 			return nil
@@ -142,12 +148,16 @@ func (c *Coordinator) ReportTask(args *ReportTaskArgs, _ *ReportTaskReply) error
 
 	switch args.Type {
 	case TaskMap:
+		// [Advanced Requirement] Avoid duplicate work
+		// We only mark the task as completed if it's currently InProgress.
+		// If it was already marked Completed (e.g., by a faster worker),
+		// we ignore this report to avoid redundant state updates.
 		if c.phase == "Map" && c.mapTasks[args.TaskID].Status == StatusInProgress {
 			c.mapTasks[args.TaskID].Status = StatusCompleted
 			c.mapLocations[args.TaskID] = args.WorkerAddress
 		}
 	case TaskReduce:
-		// 只有同世代且仍在进行中的 reduce 才能被计为完成
+		// Only reduce tasks of the same epoch and currently InProgress can be counted as completed
 		if c.phase == "Reduce" &&
 			c.reduceTasks[args.TaskID].Status == StatusInProgress &&
 			c.reduceTasks[args.TaskID].Epoch == c.epoch {
@@ -161,18 +171,18 @@ func (c *Coordinator) ReportMissingFile(args *ReportMissingArgs, _ *ReportMissin
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	// 该 Map 被认定不可用：重置为 Idle，清掉它的地址
+	// The Map is deemed unavailable: reset to Idle, clear its address
 	if c.mapTasks[args.MapTaskID].Status == StatusCompleted {
 		c.mapTasks[args.MapTaskID].Status = StatusIdle
 		c.mapLocations[args.MapTaskID] = ""
 	}
 
-	// 回退到 Map：提升世代，并把所有 Reduce 置回 Idle
+	// Fallback to Map: increment epoch, and reset all Reduce tasks to Idle
 	if c.phase == "Reduce" {
-		c.epoch++ // 关键：进入新世代，拒绝旧世代的完成上报
+		c.epoch++ // Critical: Enter new epoch, reject completion reports from old epoch
 		for i := range c.reduceTasks {
 			c.reduceTasks[i].Status = StatusIdle
-			// Epoch 会在重新分配时覆盖
+			// Epoch will be overwritten upon reassignment
 		}
 		c.phase = "Map"
 	}
@@ -194,7 +204,7 @@ func (c *Coordinator) server() {
 	var err error
 
 	if os.Getenv("DISTRIBUTED") == "true" {
-		// 兼容测试脚本里对 unix 文件存在性的检查
+		// Compatible with the check for unix file existence in test scripts
 		fakeSock := "/var/tmp/5840-mr-" + strconv.Itoa(os.Getuid())
 		_ = os.Remove(fakeSock)
 		_, _ = os.Create(fakeSock)
@@ -211,7 +221,7 @@ func (c *Coordinator) server() {
 	go http.Serve(ln, nil)
 }
 
-// ====== 对外接口 ======
+// ====== Public Interface ======
 
 func (c *Coordinator) Done() bool {
 	c.mu.Lock()
@@ -219,7 +229,7 @@ func (c *Coordinator) Done() bool {
 	return c.phase == "Done"
 }
 
-// 构造 Coordinator
+// Construct Coordinator
 func MakeCoordinator(files []string, nReduce int) *Coordinator {
 	c := &Coordinator{
 		files:        files,
