@@ -1,5 +1,10 @@
 package mr
 
+import (
+	"os"
+	"strconv"
+)
+
 //
 // RPC definitions.
 //
@@ -79,6 +84,15 @@ type ReportMissingReply struct {
 
 // 【修改】改为返回 TCP 端口
 // 在真实部署中，这通常是硬编码端口或配置参数
+// 【修改】智能切换 Socket 路径
 func coordinatorSock() string {
-	return ":1234"
+	// 只有在 AWS 部署时，手动设置这个环境变量，才用 TCP
+	if os.Getenv("DISTRIBUTED") == "true" {
+		return ":1234"
+	}
+
+	// 本地测试默认用 Unix Socket (基于 UID，文件路径，不会有 TIME_WAIT 问题)
+	s := "/var/tmp/5840-mr-"
+	s += strconv.Itoa(os.Getuid())
+	return s
 }

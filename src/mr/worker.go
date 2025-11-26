@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"hash/fnv"
+	"io"
 	"io/ioutil"
 	"log"
 	"net"
@@ -167,31 +168,12 @@ func doMap(mapf func(string, string) []KeyValue, reply *GetTaskReply) {
 func doReduce(reducef func(string, []string) string, reply *GetTaskReply) {
 	intermediate := []KeyValue{}
 
-	// // 1. 读取所有 Map 任务产生的中间文件 (mr-*-ReduceTaskID)
-	// for i := 0; i < reply.NMap; i++ {
-	// 	fileName := fmt.Sprintf("mr-%d-%d", i, reply.TaskID)
-	// 	file, err := os.Open(fileName)
-	// 	if err != nil {
-	// 		// 如果没有这个文件，可能该 Map 任务未产生对应 bucket 的数据，跳过
-	// 		continue
-	// 	}
-	// 	dec := json.NewDecoder(file)
-	// 	for {
-	// 		var kv KeyValue
-	// 		if err := dec.Decode(&kv); err != nil {
-	// 			break
-	// 		}
-	// 		intermediate = append(intermediate, kv)
-	// 	}
-	// 	file.Close()
-	// }
-
-	// 【修改点】创建一个带超时的 HTTP Client
+	// 1. 创建带超时的 HTTP Client
 	client := &http.Client{
-		Timeout: 5 * time.Second, // 设置 5 秒超时，防止无限等待
+		Timeout: 5 * time.Second, // 防止网络卡死
 	}
 
-	// 【修改】从 HTTP 拉取文件，而不是 os.Open
+	// 2. 从 HTTP 拉取文件
 	for i, mapWorkerAddr := range reply.MapLocations {
 		// 构造 URL: http://IP:Port/mr-MapID-ReduceID
 		url := fmt.Sprintf("http://%s/mr-%d-%d", mapWorkerAddr, i, reply.TaskID)
@@ -199,41 +181,52 @@ func doReduce(reducef func(string, []string) string, reply *GetTaskReply) {
 		// 发送请求
 		resp, err := client.Get(url)
 		if err != nil {
-			// 【修改点】不再是 continue，而是报错并退出
+			// 连接失败（Map Worker 挂了或网络不通）
 			fmt.Printf("Download failed from %s, reporting missing map task %d\n", url, i)
 
-			// 1. 通知 Coordinator 重做这个 Map 任务
+			// 汇报 Map 任务丢失
 			reportArgs := ReportMissingArgs{MapTaskID: i}
 			call("Coordinator.ReportMissingFile", &reportArgs, &ReportMissingReply{})
 
-			// 2. 放弃当前的 Reduce 任务 (因为数据不全，算了也没用)
-			// 直接 return，等待 Coordinator 重新调度完 Map 后，
-			// 以后会重新领取到这个 Reduce 任务
+			// 放弃当前 Reduce 任务，等待 Map 重做
 			return
 		}
 
-		// 解码
+		// 解码 JSON
 		dec := json.NewDecoder(resp.Body)
 		for {
 			var kv KeyValue
 			if err := dec.Decode(&kv); err != nil {
-				break
+				// 【关键修复】只有 io.EOF 才是正常的结束
+				if err == io.EOF {
+					break
+				}
+
+				// 如果是其他错误（例如 unexpected EOF），说明传输中途中断
+				fmt.Printf("Decode failed (network interruption) from %s: %v\n", url, err)
+				resp.Body.Close()
+
+				// 视为 Map Worker 故障，汇报并放弃
+				reportArgs := ReportMissingArgs{MapTaskID: i}
+				call("Coordinator.ReportMissingFile", &reportArgs, &ReportMissingReply{})
+				return
 			}
 			intermediate = append(intermediate, kv)
 		}
 		resp.Body.Close()
 	}
 
-	// 2. 排序
+	// 3. 排序
 	sort.Sort(ByKey(intermediate))
 
-	// 3. 创建临时输出文件
-	tempFile, err := ioutil.TempFile("", "mr-reduce-tmp-")
+	// 4. 创建临时输出文件
+	// 使用 "." 在当前目录创建，确保 os.Rename 不会跨分区
+	tempFile, err := ioutil.TempFile(".", "mr-reduce-tmp-")
 	if err != nil {
 		log.Fatalf("cannot create temp file")
 	}
 
-	// 4. 聚合 Key 并调用 reducef
+	// 5. 聚合 Key 并调用 reducef
 	i := 0
 	for i < len(intermediate) {
 		j := i + 1
@@ -252,12 +245,18 @@ func doReduce(reducef func(string, []string) string, reply *GetTaskReply) {
 		i = j
 	}
 
-	// 5. 原子重命名 (mr-out-ReduceTaskID)
+	// 6. 原子重命名 (mr-out-ReduceTaskID)
 	tempFile.Close()
 	finalName := fmt.Sprintf("mr-out-%d", reply.TaskID)
-	os.Rename(tempFile.Name(), finalName)
 
-	// 6. 汇报完成
+	// 检查 Rename 是否成功
+	if err := os.Rename(tempFile.Name(), finalName); err != nil {
+		fmt.Printf("Rename failed for %s: %v\n", finalName, err)
+		os.Remove(tempFile.Name()) // 清理垃圾
+		return                     // 不汇报完成，等待重试
+	}
+
+	// 7. 汇报完成
 	reportArgs := ReportTaskArgs{Type: TaskReduce, TaskID: reply.TaskID}
 	call("Coordinator.ReportTask", &reportArgs, &ReportTaskReply{})
 }
@@ -293,21 +292,25 @@ func CallExample() {
 // usually returns true.
 // returns false if something goes wrong.
 func call(rpcname string, args interface{}, reply interface{}) bool {
-	// sockname := coordinatorSock()
-	// c, err := rpc.DialHTTP("unix", sockname)
-	// 【修改】使用 TCP 连接
-	// 这里的 IP 假设 Coordinator 就在本机，如果是多机测试，这里需要改成 Coordinator 的真实 IP
-	// 优先从环境变量读取 Coordinator 地址，如果没有则默认 127.0.0.1
-	host := os.Getenv("COORDINATOR_HOST")
-	if host == "" {
-		host = "127.0.0.1"
+	var c *rpc.Client
+	var err error
+
+	// 【修改】根据模式选择连接方式
+	if os.Getenv("DISTRIBUTED") == "true" {
+		// AWS 模式：TCP
+		host := os.Getenv("COORDINATOR_HOST")
+		if host == "" {
+			host = "127.0.0.1"
+		}
+		c, err = rpc.DialHTTP("tcp", host+coordinatorSock())
+	} else {
+		// 本地模式：Unix Socket
+		sockname := coordinatorSock()
+		c, err = rpc.DialHTTP("unix", sockname)
 	}
 
-	// 拼装地址
-	address := host + coordinatorSock()
-
-	c, err := rpc.DialHTTP("tcp", address)
 	if err != nil {
+		// 连接失败返回 false，让 Worker 优雅退出
 		return false
 	}
 	defer c.Close()

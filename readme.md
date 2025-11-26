@@ -32,6 +32,8 @@ rm mr-out*
 ```
 ssh -i vockey.pem ec2-user@<your_public_ip>
 
+go build -race -buildmode=plugin ../mrapps/wc.go
+
 场景：双 AWS 实例部署 (内网互通)
 
 Instance A (Coordinator + Worker 1) IP: 172.31.0.1

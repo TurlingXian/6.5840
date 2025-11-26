@@ -154,11 +154,12 @@ func (c *Coordinator) ReportMissingFile(args *ReportMissingArgs, reply *ReportMi
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	// 只要有人报错，就标记该 Map 任务重做
-	c.mapTasks[args.MapTaskID].Status = StatusIdle
-	// 并且强制把阶段回退到 Map，这样 GetTask 就会重新分发这个 Map 任务
-	c.phase = "Map"
-
+	// 只有当该 Map 任务处于“已完成”状态时才重置
+	// 防止打断已经在帮修的 Worker
+	if c.mapTasks[args.MapTaskID].Status == StatusCompleted {
+		c.mapTasks[args.MapTaskID].Status = StatusIdle
+		c.phase = "Map"
+	}
 	return nil
 }
 
@@ -170,37 +171,30 @@ func (c *Coordinator) Example(args *ExampleArgs, reply *ExampleReply) error {
 	return nil
 }
 
-// start a thread that listens for RPCs from worker.go
-// func (c *Coordinator) server() {
-// 	rpc.Register(c)
-// 	rpc.HandleHTTP()
-// 	//l, e := net.Listen("tcp", ":1234")
-// 	sockname := coordinatorSock()
-// 	os.Remove(sockname)
-// 	l, e := net.Listen("unix", sockname)
-// 	if e != nil {
-// 		log.Fatal("listen error:", e)
-// 	}
-// 	go http.Serve(l, nil)
-// }
-
 func (c *Coordinator) server() {
 	rpc.Register(c)
 	rpc.HandleHTTP()
 
-	// ---------------------------------------------------------
-	// 【新增】创建一个假的 Unix Socket 文件来“欺骗”测试脚本
-	// 这样 test-mr.sh 里的 while 循环才会继续运行，不断重启崩溃的 Worker
-	// ---------------------------------------------------------
-	fakeSock := "/var/tmp/5840-mr-" + strconv.Itoa(os.Getuid())
-	os.Remove(fakeSock)           // 先清理旧的
-	f, err := os.Create(fakeSock) // 创建一个空文件
-	if err == nil {
-		f.Close()
+	var l net.Listener
+	var e error
+
+	// 【修改】根据模式选择监听方式
+	if os.Getenv("DISTRIBUTED") == "true" {
+		// AWS 模式：TCP
+		// 记得加上那个 fakeSock 逻辑，防止 crash test 脚本因为找不到文件而不启动 worker
+		// 虽然在 TCP 模式下 crash test 本来就难跑，但加个保险
+		fakeSock := "/var/tmp/5840-mr-" + strconv.Itoa(os.Getuid())
+		os.Remove(fakeSock)
+		os.Create(fakeSock)
+
+		l, e = net.Listen("tcp", coordinatorSock())
+	} else {
+		// 本地模式：Unix Socket (最稳)
+		sockname := coordinatorSock()
+		os.Remove(sockname)
+		l, e = net.Listen("unix", sockname)
 	}
-	// ---------------------------------------------------------
-	// 【修改】改为 TCP 监听
-	l, e := net.Listen("tcp", coordinatorSock())
+
 	if e != nil {
 		log.Fatal("listen error:", e)
 	}
