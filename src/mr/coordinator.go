@@ -9,11 +9,12 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
 
-// ====== Internal Status ======
+// ===== internal state =====
 
 type TaskStatus int
 
@@ -28,21 +29,21 @@ type Task struct {
 	ID        int
 	Status    TaskStatus
 	StartTime time.Time
-	Epoch     int // The epoch when this task was assigned
+	Epoch     int
 }
 
 type Coordinator struct {
 	mu           sync.Mutex
 	files        []string
 	nReduce      int
-	phase        string // "Map" / "Reduce" / "Done"
+	phase        string // "Map" | "Reduce" | "Done"
 	mapTasks     []Task
 	reduceTasks  []Task
-	mapLocations []string // index=MapTaskID, value="ip:port"
-	epoch        int      // Global epoch; incremented every time we fallback from Reduce to Map
+	mapLocations []string
+	epoch        int
 }
 
-// ====== RPC handlers ======
+// ===== RPC handlers =====
 
 func (c *Coordinator) GetTask(_ *GetTaskArgs, reply *GetTaskReply) error {
 	c.mu.Lock()
@@ -54,9 +55,6 @@ func (c *Coordinator) GetTask(_ *GetTaskArgs, reply *GetTaskReply) error {
 		for i := range c.mapTasks {
 			st := c.mapTasks[i].Status
 			if st == StatusInProgress && time.Since(c.mapTasks[i].StartTime) > 10*time.Second {
-				// [Advanced Requirement] Handle worker failures and delays
-				// If a worker hasn't finished in 10 seconds, we assume it crashed
-				// or is too slow. We reset the task to Idle to re-assign it to another worker.
 				c.mapTasks[i].Status = StatusIdle
 				st = StatusIdle
 			}
@@ -87,16 +85,13 @@ func (c *Coordinator) GetTask(_ *GetTaskArgs, reply *GetTaskReply) error {
 		for i := range c.reduceTasks {
 			st := c.reduceTasks[i].Status
 			if st == StatusInProgress && time.Since(c.reduceTasks[i].StartTime) > 10*time.Second {
-				// [Advanced Requirement] Handle worker failures and delays
-				// If a worker hasn't finished in 10 seconds, we assume it crashed
-				// or is too slow. We reset the task to Idle to re-assign it to another worker.
 				c.reduceTasks[i].Status = StatusIdle
 				st = StatusIdle
 			}
 			if st == StatusIdle {
 				c.reduceTasks[i].Status = StatusInProgress
 				c.reduceTasks[i].StartTime = time.Now()
-				c.reduceTasks[i].Epoch = c.epoch // Assign with current epoch
+				c.reduceTasks[i].Epoch = c.epoch
 
 				reply.Type = TaskReduce
 				reply.TaskID = c.reduceTasks[i].ID
@@ -109,7 +104,7 @@ func (c *Coordinator) GetTask(_ *GetTaskArgs, reply *GetTaskReply) error {
 			}
 		}
 
-		// -- Completion Gatekeeper: Before entering Done, check if nReduce mr-out-* files actually exist on disk --
+		// 完成守门：真的有 nReduce 个 mr-out-* 才算 Done
 		if allDone {
 			matches, _ := filepath.Glob("mr-out-*")
 			have := 0
@@ -120,14 +115,12 @@ func (c *Coordinator) GetTask(_ *GetTaskArgs, reply *GetTaskReply) error {
 				}
 			}
 			if have < c.nReduce {
-				// Incomplete, force all reduce tasks back to Idle, stay in Reduce phase to rerun
 				for i := range c.reduceTasks {
 					c.reduceTasks[i].Status = StatusIdle
 				}
 				reply.Type = TaskWait
 				return nil
 			}
-			// Files complete, truly finished
 			c.phase = "Done"
 			reply.Type = TaskExit
 			return nil
@@ -148,16 +141,11 @@ func (c *Coordinator) ReportTask(args *ReportTaskArgs, _ *ReportTaskReply) error
 
 	switch args.Type {
 	case TaskMap:
-		// [Advanced Requirement] Avoid duplicate work
-		// We only mark the task as completed if it's currently InProgress.
-		// If it was already marked Completed (e.g., by a faster worker),
-		// we ignore this report to avoid redundant state updates.
 		if c.phase == "Map" && c.mapTasks[args.TaskID].Status == StatusInProgress {
 			c.mapTasks[args.TaskID].Status = StatusCompleted
 			c.mapLocations[args.TaskID] = args.WorkerAddress
 		}
 	case TaskReduce:
-		// Only reduce tasks of the same epoch and currently InProgress can be counted as completed
 		if c.phase == "Reduce" &&
 			c.reduceTasks[args.TaskID].Status == StatusInProgress &&
 			c.reduceTasks[args.TaskID].Epoch == c.epoch {
@@ -171,21 +159,61 @@ func (c *Coordinator) ReportMissingFile(args *ReportMissingArgs, _ *ReportMissin
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	// The Map is deemed unavailable: reset to Idle, clear its address
-	if c.mapTasks[args.MapTaskID].Status == StatusCompleted {
-		c.mapTasks[args.MapTaskID].Status = StatusIdle
+	if args.MapTaskID >= 0 && args.MapTaskID < len(c.mapTasks) {
+		// 该 map 视为不可用：重置并清地址
+		if c.mapTasks[args.MapTaskID].Status == StatusCompleted {
+			c.mapTasks[args.MapTaskID].Status = StatusIdle
+		}
 		c.mapLocations[args.MapTaskID] = ""
 	}
 
-	// Fallback to Map: increment epoch, and reset all Reduce tasks to Idle
+	// 强回退：进入新世代，所有 reduce 作废
 	if c.phase == "Reduce" {
-		c.epoch++ // Critical: Enter new epoch, reject completion reports from old epoch
+		c.epoch++
 		for i := range c.reduceTasks {
 			c.reduceTasks[i].Status = StatusIdle
-			// Epoch will be overwritten upon reassignment
 		}
 		c.phase = "Map"
 	}
+	return nil
+}
+
+// 仅“转发代理”：ADV + COORD_PROXY=forward 时启用；不读本地盘
+func (c *Coordinator) ProxyFetch(args *ProxyFetchArgs, reply *ProxyFetchReply) error {
+	mode := strings.ToUpper(os.Getenv("MODE"))
+	proxy := strings.ToLower(os.Getenv("COORD_PROXY")) // "forward" | "off"
+	if mode != "ADV" || proxy != "forward" {
+		reply.Exists = false
+		return nil
+	}
+
+	c.mu.Lock()
+	addr := ""
+	if args.MapTaskID >= 0 && args.MapTaskID < len(c.mapLocations) {
+		addr = c.mapLocations[args.MapTaskID]
+	}
+	c.mu.Unlock()
+
+	if addr == "" {
+		reply.Exists = false
+		return nil
+	}
+
+	client, err := rpc.DialHTTP("tcp", addr)
+	if err != nil {
+		reply.Exists = false
+		return nil
+	}
+	defer client.Close()
+
+	wArgs := FetchArgs{MapTaskID: args.MapTaskID, ReduceTaskID: args.ReduceTaskID}
+	var wReply FetchReply
+	if err := client.Call("Worker.FetchPartition", &wArgs, &wReply); err != nil {
+		reply.Exists = false
+		return nil
+	}
+	reply.Exists = wReply.Exists
+	reply.Data = wReply.Data
 	return nil
 }
 
@@ -194,7 +222,7 @@ func (c *Coordinator) Example(args *ExampleArgs, reply *ExampleReply) error {
 	return nil
 }
 
-// ====== HTTP-RPC Server ======
+// ===== server =====
 
 func (c *Coordinator) server() {
 	_ = rpc.Register(c)
@@ -204,11 +232,10 @@ func (c *Coordinator) server() {
 	var err error
 
 	if os.Getenv("DISTRIBUTED") == "true" {
-		// Compatible with the check for unix file existence in test scripts
+		// 测试脚本会检查这个 unix 文件是否存在
 		fakeSock := "/var/tmp/5840-mr-" + strconv.Itoa(os.Getuid())
 		_ = os.Remove(fakeSock)
 		_, _ = os.Create(fakeSock)
-
 		ln, err = net.Listen("tcp", coordinatorSock())
 	} else {
 		sock := coordinatorSock()
@@ -221,7 +248,7 @@ func (c *Coordinator) server() {
 	go http.Serve(ln, nil)
 }
 
-// ====== Public Interface ======
+// ===== public =====
 
 func (c *Coordinator) Done() bool {
 	c.mu.Lock()
@@ -229,7 +256,6 @@ func (c *Coordinator) Done() bool {
 	return c.phase == "Done"
 }
 
-// Construct Coordinator
 func MakeCoordinator(files []string, nReduce int) *Coordinator {
 	c := &Coordinator{
 		files:        files,

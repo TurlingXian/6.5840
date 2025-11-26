@@ -5,12 +5,11 @@ import (
 	"strconv"
 )
 
-// ====== Common RPC Definitions ======
+// ===== RPC types =====
 
 type ExampleArgs struct{ X int }
 type ExampleReply struct{ Y int }
 
-// Task type
 type TaskType int
 
 const (
@@ -20,35 +19,33 @@ const (
 	TaskExit   TaskType = 3
 )
 
-// Worker -> Coordinator: Request a task
+// Worker -> Coordinator
 type GetTaskArgs struct{}
 
-// Coordinator -> Worker: Assign a task
 type GetTaskReply struct {
 	Type         TaskType
-	TaskID       int    // Map: 0..nMap-1; Reduce: 0..nReduce-1
-	FileName     string // Used only for Map tasks
-	NReduce      int    // Needed for Map phase
-	NMap         int    // Needed for Reduce phase
-	MapLocations []string
+	TaskID       int
+	FileName     string
+	NReduce      int
+	NMap         int
+	MapLocations []string // index = mapID, value = "ip:port"
 }
 
-// Worker -> Coordinator: Report task completion
+// Worker -> Coordinator
 type ReportTaskArgs struct {
 	Type          TaskType
 	TaskID        int
-	WorkerAddress string // Map task reports its RPC address upon completion
+	WorkerAddress string // map 完成时报告自己可达地址
 }
 type ReportTaskReply struct{}
 
-// Reduce Worker reports missing Map partition
+// Reduce -> Coordinator（报告某个 map 分片拿不到）
 type ReportMissingArgs struct {
 	MapTaskID int
 }
 type ReportMissingReply struct{}
 
-// ====== Worker<->Worker Fetch RPC ======
-
+// Worker <-> Worker：抓取 map 分片
 type FetchArgs struct {
 	MapTaskID    int
 	ReduceTaskID int
@@ -58,7 +55,18 @@ type FetchReply struct {
 	Exists bool
 }
 
-// local mode: Unix Socket; distributed mode (DISTRIBUTED=true): TCP :1234
+// Reduce -> Coordinator：仅“转发代理”（ADV 模式可选）
+type ProxyFetchArgs struct {
+	MapTaskID    int
+	ReduceTaskID int
+}
+type ProxyFetchReply struct {
+	Data   []byte
+	Exists bool
+}
+
+// ===== coordinator socket =====
+
 func coordinatorSock() string {
 	if os.Getenv("DISTRIBUTED") == "true" {
 		return ":1234"

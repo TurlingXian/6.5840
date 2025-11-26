@@ -28,6 +28,12 @@ rm mr-out*
 ```
 
 ### advanced
+MODE=BASIC（默认）：与课程 Hints 一致，共享目录直读 mr-X-Y，稳定通过 test-mr.sh。
+
+MODE=ADV：多机 / 无共享盘。中间文件只在 Map 所在机器；Reduce 通过 worker↔worker RPC 拉取。失败有界重试后快速回退；epoch 防旧结果；Done 前做文件守门。
+
+可选代理：COORD_PROXY=forward 时，Coordinator 仅做转发（不读盘）；COORD_PROXY=off（默认）则不代理。
+
 
 ```
 ssh -i vockey.pem ec2-user@<your_public_ip>
@@ -44,6 +50,7 @@ Bash
 go run mrcoordinator.go pg-*.txt
 
 # 启动 Worker 1
+export MODE=ADV
 export DISTRIBUTED=true
 export COORDINATOR_HOST=127.0.0.1
 export WORKER_IP=172.31.0.1
@@ -53,6 +60,7 @@ Instance B (Worker 2) IP: 172.31.0.2
 Bash
 
 # 启动 Worker 2
+export MODE=ADV
 export DISTRIBUTED=true
 export COORDINATOR_HOST=172.31.0.1
 export WORKER_IP=172.31.0.2
