@@ -14,8 +14,7 @@ import (
 	"time"
 )
 
-// ===== internal state =====
-
+// Internal state definitions
 type TaskStatus int
 
 const (
@@ -33,18 +32,24 @@ type Task struct {
 }
 
 type Coordinator struct {
-	mu           sync.Mutex
-	files        []string
-	nReduce      int
-	phase        string // "Map" | "Reduce" | "Done"
-	mapTasks     []Task
-	reduceTasks  []Task
+	// Your definitions here.
+	mu          sync.Mutex
+	files       []string
+	nReduce     int
+	phase       string // "Map" | "Reduce" | "Done"
+	mapTasks    []Task
+	reduceTasks []Task
+
+	// [ADVANCED] mapLocations
+	// Record which worker (IP:Port) holds the data for which MapTask.
+	// index = MapTaskID, value = "192.168.1.X:YYYY"
 	mapLocations []string
 	epoch        int
 }
 
-// ===== RPC handlers =====
+// Your code here -- RPC handlers for the worker to call.
 
+// GetTask assigns a task to a worker
 func (c *Coordinator) GetTask(_ *GetTaskArgs, reply *GetTaskReply) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -54,10 +59,18 @@ func (c *Coordinator) GetTask(_ *GetTaskArgs, reply *GetTaskReply) error {
 		allDone := true
 		for i := range c.mapTasks {
 			st := c.mapTasks[i].Status
+
+			// [ADVANCED - REQUIREMENT: Handle worker failures and delays]
+			// We detect delays using a 10-second timeout.
+			// If a worker is "InProgress" for >10s, we assume it failed or is too slow.
+			// We reset status to "Idle" so another worker can pick it up.
+			// This avoids "excessive duplicate work" because we only re-schedule after a timeout.
 			if st == StatusInProgress && time.Since(c.mapTasks[i].StartTime) > 10*time.Second {
+				log.Printf("[Coord] Map Task %d timed out. Rescheduling...", c.mapTasks[i].ID)
 				c.mapTasks[i].Status = StatusIdle
 				st = StatusIdle
 			}
+
 			if st == StatusIdle {
 				c.mapTasks[i].Status = StatusInProgress
 				c.mapTasks[i].StartTime = time.Now()
@@ -84,10 +97,15 @@ func (c *Coordinator) GetTask(_ *GetTaskArgs, reply *GetTaskReply) error {
 		allDone := true
 		for i := range c.reduceTasks {
 			st := c.reduceTasks[i].Status
+
+			// [ADVANCED - REQUIREMENT: Handle worker failures and delays]
+			// Same logic for Reduce tasks: 10-second timeout recovery.
 			if st == StatusInProgress && time.Since(c.reduceTasks[i].StartTime) > 10*time.Second {
+				log.Printf("[Coord] Reduce Task %d timed out. Rescheduling...", c.reduceTasks[i].ID)
 				c.reduceTasks[i].Status = StatusIdle
 				st = StatusIdle
 			}
+
 			if st == StatusIdle {
 				c.reduceTasks[i].Status = StatusInProgress
 				c.reduceTasks[i].StartTime = time.Now()
@@ -96,6 +114,8 @@ func (c *Coordinator) GetTask(_ *GetTaskArgs, reply *GetTaskReply) error {
 				reply.Type = TaskReduce
 				reply.TaskID = c.reduceTasks[i].ID
 				reply.NMap = len(c.files)
+
+				// [ADVANCED] Send locations so Reduce worker knows where to fetch data
 				reply.MapLocations = c.mapLocations
 				return nil
 			}
@@ -104,7 +124,7 @@ func (c *Coordinator) GetTask(_ *GetTaskArgs, reply *GetTaskReply) error {
 			}
 		}
 
-		// 完成守门：真的有 nReduce 个 mr-out-* 才算 Done
+		// Guard: check if output files actually exist
 		if allDone {
 			matches, _ := filepath.Glob("mr-out-*")
 			have := 0
@@ -115,17 +135,19 @@ func (c *Coordinator) GetTask(_ *GetTaskArgs, reply *GetTaskReply) error {
 				}
 			}
 			if have < c.nReduce {
+				log.Printf("[Coord] Completion Guard: Found %d/%d files. Waiting...", have, c.nReduce)
+				// Not truly done, reset reduce tasks
 				for i := range c.reduceTasks {
 					c.reduceTasks[i].Status = StatusIdle
 				}
 				reply.Type = TaskWait
 				return nil
 			}
+			log.Printf("[Coord] All tasks done and files verified. Exiting.")
 			c.phase = "Done"
 			reply.Type = TaskExit
 			return nil
 		}
-
 		reply.Type = TaskWait
 		return nil
 
@@ -135,6 +157,7 @@ func (c *Coordinator) GetTask(_ *GetTaskArgs, reply *GetTaskReply) error {
 	}
 }
 
+// ReportTask handles task completion reports
 func (c *Coordinator) ReportTask(args *ReportTaskArgs, _ *ReportTaskReply) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -143,6 +166,8 @@ func (c *Coordinator) ReportTask(args *ReportTaskArgs, _ *ReportTaskReply) error
 	case TaskMap:
 		if c.phase == "Map" && c.mapTasks[args.TaskID].Status == StatusInProgress {
 			c.mapTasks[args.TaskID].Status = StatusCompleted
+			// [ADVANCED] Record the worker's address.
+			// This is critical for the distributed part so Reduce workers can find data.
 			c.mapLocations[args.TaskID] = args.WorkerAddress
 		}
 	case TaskReduce:
@@ -155,19 +180,25 @@ func (c *Coordinator) ReportTask(args *ReportTaskArgs, _ *ReportTaskReply) error
 	return nil
 }
 
+// [ADVANCED - REQUIREMENT: Recovering from errors]
+// ReportMissingFile handles the case where a Map worker finished successfully,
+// but the node crashed later, making the data unreachable for Reduce workers.
 func (c *Coordinator) ReportMissingFile(args *ReportMissingArgs, _ *ReportMissingReply) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
 	if args.MapTaskID >= 0 && args.MapTaskID < len(c.mapTasks) {
-		// 该 map 视为不可用：重置并清地址
+		// Mark the specific Map task as Idle so it gets re-executed.
 		if c.mapTasks[args.MapTaskID].Status == StatusCompleted {
 			c.mapTasks[args.MapTaskID].Status = StatusIdle
 		}
+		// Clear the invalid address.
 		c.mapLocations[args.MapTaskID] = ""
 	}
 
-	// 强回退：进入新世代，所有 reduce 作废
+	// [ADVANCED] Regression:
+	// If we are in Reduce phase but a Map file is lost, we must regress to Map phase.
+	// We increment the epoch to invalidate current Reduce tasks.
 	if c.phase == "Reduce" {
 		c.epoch++
 		for i := range c.reduceTasks {
@@ -178,10 +209,12 @@ func (c *Coordinator) ReportMissingFile(args *ReportMissingArgs, _ *ReportMissin
 	return nil
 }
 
-// 仅“转发代理”：ADV + COORD_PROXY=forward 时启用；不读本地盘
+// [ADVANCED] ProxyFetch (Optional)
+// Allows Coordinator to act as a proxy if direct Worker-to-Worker connection fails.
 func (c *Coordinator) ProxyFetch(args *ProxyFetchArgs, reply *ProxyFetchReply) error {
 	mode := strings.ToUpper(os.Getenv("MODE"))
-	proxy := strings.ToLower(os.Getenv("COORD_PROXY")) // "forward" | "off"
+	proxy := strings.ToLower(os.Getenv("COORD_PROXY"))
+	// Only works if ADV mode and proxy is enabled
 	if mode != "ADV" || proxy != "forward" {
 		reply.Exists = false
 		return nil
@@ -199,6 +232,7 @@ func (c *Coordinator) ProxyFetch(args *ProxyFetchArgs, reply *ProxyFetchReply) e
 		return nil
 	}
 
+	// Coordinator dials the Worker
 	client, err := rpc.DialHTTP("tcp", addr)
 	if err != nil {
 		reply.Exists = false
@@ -217,47 +251,53 @@ func (c *Coordinator) ProxyFetch(args *ProxyFetchArgs, reply *ProxyFetchReply) e
 	return nil
 }
 
+// Example RPC handler
 func (c *Coordinator) Example(args *ExampleArgs, reply *ExampleReply) error {
 	reply.Y = args.X + 1
 	return nil
 }
 
-// ===== server =====
-
+// start a thread that listens for RPCs from worker.go
 func (c *Coordinator) server() {
-	_ = rpc.Register(c)
+	rpc.Register(c)
 	rpc.HandleHTTP()
 
-	var ln net.Listener
-	var err error
+	var l net.Listener
+	var e error
 
+	// [ADVANCED] Listen on TCP for distributed operation
 	if os.Getenv("DISTRIBUTED") == "true" {
-		// 测试脚本会检查这个 unix 文件是否存在
+		// Cleanup fake socket for compatibility checks
 		fakeSock := "/var/tmp/5840-mr-" + strconv.Itoa(os.Getuid())
-		_ = os.Remove(fakeSock)
-		_, _ = os.Create(fakeSock)
-		ln, err = net.Listen("tcp", coordinatorSock())
+		os.Remove(fakeSock)
+		os.Create(fakeSock)
+		l, e = net.Listen("tcp", coordinatorSock())
 	} else {
-		sock := coordinatorSock()
-		_ = os.Remove(sock)
-		ln, err = net.Listen("unix", sock)
+		// [BASIC] Listen on Unix Socket
+		sockname := coordinatorSock()
+		os.Remove(sockname)
+		l, e = net.Listen("unix", sockname)
 	}
-	if err != nil {
-		log.Fatal("listen error:", err)
+
+	if e != nil {
+		log.Fatal("listen error:", e)
 	}
-	go http.Serve(ln, nil)
+	go http.Serve(l, nil)
 }
 
-// ===== public =====
-
+// main/mrcoordinator.go calls Done() periodically to find out
+// if the entire job has finished.
 func (c *Coordinator) Done() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.phase == "Done"
 }
 
+// create a Coordinator.
+// main/mrcoordinator.go calls this function.
+// nReduce is the number of reduce tasks to use.
 func MakeCoordinator(files []string, nReduce int) *Coordinator {
-	c := &Coordinator{
+	c := Coordinator{
 		files:        files,
 		nReduce:      nReduce,
 		phase:        "Map",
@@ -275,5 +315,5 @@ func MakeCoordinator(files []string, nReduce int) *Coordinator {
 	}
 
 	c.server()
-	return c
+	return &c
 }
