@@ -44,6 +44,7 @@ Bash
 go run mrcoordinator.go pg-*.txt
 
 # 启动 Worker 1
+export DISTRIBUTED=true
 export COORDINATOR_HOST=127.0.0.1
 export WORKER_IP=172.31.0.1
 go run mrworker.go wc.so
@@ -52,6 +53,7 @@ Instance B (Worker 2) IP: 172.31.0.2
 Bash
 
 # 启动 Worker 2
+export DISTRIBUTED=true
 export COORDINATOR_HOST=172.31.0.1
 export WORKER_IP=172.31.0.2
 go run mrworker.go wc.so
