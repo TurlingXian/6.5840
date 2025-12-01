@@ -11,11 +11,7 @@ import (
 	"strconv"
 )
 
-//
-// example to show how to declare the arguments
-// and reply for an RPC.
-//
-
+// Example RPC args/reply used by the provided Example() code.
 type ExampleArgs struct {
 	X int
 }
@@ -24,9 +20,7 @@ type ExampleReply struct {
 	Y int
 }
 
-// Add your RPC definitions here.
-
-// TaskType definitions
+// TaskType is used by coordinator and workers to distinguish task kinds.
 type TaskType int
 
 const (
@@ -36,9 +30,10 @@ const (
 	TaskExit   TaskType = 3
 )
 
-// Worker -> Coordinator: Ask for a task
+// Worker -> Coordinator: ask for a task.
 type GetTaskArgs struct{}
 
+// GetTaskReply describes the task that the coordinator assigns.
 type GetTaskReply struct {
 	Type     TaskType
 	TaskID   int
@@ -46,32 +41,33 @@ type GetTaskReply struct {
 	NReduce  int
 	NMap     int
 
-	// [ADVANCED] MapLocations tells Reduce workers where to fetch data.
-	// key = MapTaskID, value = "IP:Port"
+	// [ADVANCED] MapLocations tells Reduce workers which Map worker
+	// holds the intermediate data for each Map task.
+	// index = MapTaskID, value = "IP:Port" of the worker.
 	MapLocations []string
 }
 
-// Worker -> Coordinator: Report task completion
+// Worker -> Coordinator: report task completion.
 type ReportTaskArgs struct {
 	Type   TaskType
 	TaskID int
 
-	// [ADVANCED] WorkerAddress: Map Worker reports its own IP:Port upon completion.
-	// The coordinator stores this to direct Reduce workers later.
+	// [ADVANCED] WorkerAddress: Map worker reports its own IP:Port
+	// so the coordinator knows where the intermediate data lives.
 	WorkerAddress string
 }
 
 type ReportTaskReply struct{}
 
-// Reduce -> Coordinator: Report missing map output (Fault Tolerance)
+// Reduce -> Coordinator: report that a map output is missing or corrupted.
 type ReportMissingArgs struct {
 	MapTaskID int
 }
 
 type ReportMissingReply struct{}
 
-// [ADVANCED] Worker <-> Worker: Fetch intermediate data
-// Used by Reduce Worker to fetch file content from Map Worker.
+// [ADVANCED] Worker <-> Worker: fetch intermediate partition data.
+// Used by Reduce workers to fetch file content from Map workers.
 type FetchArgs struct {
 	MapTaskID    int
 	ReduceTaskID int
@@ -82,27 +78,16 @@ type FetchReply struct {
 	Exists bool
 }
 
-// [ADVANCED] Coordinator proxy fetch (Optional fallback)
-type ProxyFetchArgs struct {
-	MapTaskID    int
-	ReduceTaskID int
-}
-
-type ProxyFetchReply struct {
-	Data   []byte
-	Exists bool
-}
-
-// Cook up a unique-ish UNIX-domain socket name
-// in /var/tmp, for the coordinator.
-// Can't use the current directory since
-// Athena AFS doesn't support UNIX-domain sockets.
+// coordinatorSock returns either a Unix-domain socket path (basic lab)
+// or a TCP port string (advanced distributed mode).
 func coordinatorSock() string {
-	// [ADVANCED] Support TCP for distributed mode.
-	// If DISTRIBUTED=true, return a port instead of a file path.
+	// [ADVANCED] In distributed mode we use a TCP port, not a Unix socket.
 	if os.Getenv("DISTRIBUTED") == "true" {
+		// Just a port, coordinator will listen on ":1234".
 		return ":1234"
 	}
+
+	// Original lab behavior: Unix-domain socket in /var/tmp.
 	s := "/var/tmp/5840-mr-"
 	s += strconv.Itoa(os.Getuid())
 	return s
